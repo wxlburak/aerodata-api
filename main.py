@@ -363,13 +363,13 @@ def get_aircraft(
         }
 
     except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail=get_message(lang, "database_error")
+    raise
+except Exception as error:
+    print("AIRPORT DATABASE ERROR:", repr(error), flush=True)
+    raise HTTPException(
+        status_code=500,
+        detail=get_message(lang, "database_error")
         )
-
 
 @app.get("/airport/{code}")
 def get_airport(
