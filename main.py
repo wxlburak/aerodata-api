@@ -5,7 +5,7 @@ import io
 import json
 
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query
@@ -16,10 +16,12 @@ from supabase import create_client, Client
 # APP CONFIGURATION
 # ==========================================
 
+APP_VERSION = "1.3.1"
+
 app = FastAPI(
     title="AeroData API",
     description="Aviation information API",
-    version="1.3.0"
+    version=APP_VERSION
 )
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
@@ -36,6 +38,8 @@ ADSBDB_URL = "https://api.adsbdb.com/v0"
 OURAIRPORTS_BASE = (
     "https://davidmegginson.github.io/ourairports-data/"
 )
+
+USER_AGENT = "AeroData-API/1.3.1"
 
 
 # ==========================================
@@ -64,7 +68,7 @@ MESSAGES = {
     "id": {
         "not_found": "Informasi tidak ditemukan.",
         "database_error": "Kesalahan koneksi database.",
-        "not_configured": "Database belum dikonfigurasi。",
+        "not_configured": "Database belum dikonfigurasi.",
         "provider_error": "Penyedia data sementara tidak tersedia."
     },
     "de": {
@@ -92,21 +96,8 @@ def get_database() -> Client:
 
 
 # ==========================================
-# CSV HELPERS
+# DATA CONVERSION HELPERS
 # ==========================================
-
-def open_csv(filename: str):
-    url = OURAIRPORTS_BASE + filename
-
-    request = Request(
-        url,
-        headers={
-            "User-Agent": "AeroData-API/1.3"
-        }
-    )
-
-    return urlopen(request, timeout=60)
-
 
 def parse_number(value):
     if value is None or value == "":
@@ -118,10 +109,41 @@ def parse_number(value):
         return None
 
 
+def parse_integer(value):
+    """
+    Converts values such as 325.0 into integer 325.
+    Returns None for empty or invalid values.
+    """
+    if value is None or value == "":
+        return None
+
+    try:
+        return int(float(value))
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def parse_bool(value):
     return str(value).strip().lower() in (
         "1", "true", "yes"
     )
+
+
+# ==========================================
+# CSV HELPERS
+# ==========================================
+
+def open_csv(filename: str):
+    url = OURAIRPORTS_BASE + filename
+
+    request = Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT
+        }
+    )
+
+    return urlopen(request, timeout=60)
 
 
 def get_country_name(country_code: str):
@@ -199,16 +221,22 @@ def find_runways(airport_ident: str):
             results.append({
                 "low_end": row.get("le_ident"),
                 "high_end": row.get("he_ident"),
-                "length_ft": parse_number(
+
+                # Supabase integer-compatible values
+                "length_ft": parse_integer(
                     row.get("length_ft")
                 ),
-                "width_ft": parse_number(
+
+                "width_ft": parse_integer(
                     row.get("width_ft")
                 ),
+
                 "surface": row.get("surface"),
+
                 "lighted": parse_bool(
                     row.get("lighted")
                 ),
+
                 "closed": parse_bool(
                     row.get("closed")
                 )
@@ -225,6 +253,9 @@ def fetch_airport_from_provider(code: str):
 
     ident = row.get("ident")
 
+    if not ident:
+        return None
+
     country = get_country_name(
         row.get("iso_country")
     )
@@ -236,22 +267,29 @@ def fetch_airport_from_provider(code: str):
             row.get("icao_code")
             or ident
         ),
+
         "iata": (
             row.get("iata_code")
             or None
         ),
+
         "name": row.get("name"),
         "city": row.get("municipality"),
         "country": country,
+
         "latitude": parse_number(
             row.get("latitude_deg")
         ),
+
         "longitude": parse_number(
             row.get("longitude_deg")
         ),
-        "elevation": parse_number(
+
+        # Supabase integer-compatible value
+        "elevation": parse_integer(
             row.get("elevation_ft")
         ),
+
         "photo_url": None,
         "source": "OurAirports",
         "runways": runways
@@ -271,7 +309,7 @@ def fetch_aircraft_from_adsbdb(registration: str):
     request = Request(
         url,
         headers={
-            "User-Agent": "AeroData-API/1.3"
+            "User-Agent": USER_AGENT
         }
     )
 
@@ -288,6 +326,7 @@ def fetch_aircraft_from_adsbdb(registration: str):
     except HTTPError as error:
         if error.code == 404:
             return None
+
         raise
 
 
@@ -301,13 +340,16 @@ def convert_aircraft_data(aircraft: dict):
         "aircraft_age": None,
         "first_flight": None,
         "delivery_date": None,
+
         "country": aircraft.get(
             "registered_owner_country_name"
         ),
+
         "photo_url": (
             aircraft.get("url_photo")
             or aircraft.get("url_photo_thumbnail")
         ),
+
         "source": "ADSBdb"
     }
 
@@ -321,7 +363,7 @@ def home():
     return {
         "name": "AeroData API",
         "status": "online",
-        "version": "1.3.0"
+        "version": APP_VERSION
     }
 
 
@@ -345,7 +387,7 @@ def get_aircraft(
     db = get_database()
     registration = registration.strip().upper()
 
-    # Check database cache.
+    # 1. Check database cache.
     try:
         result = (
             db.table("aircraft_cache")
@@ -375,7 +417,7 @@ def get_aircraft(
             "data": result.data[0]
         }
 
-    # Fetch from ADSBdb.
+    # 2. Fetch from ADSBdb.
     try:
         aircraft = fetch_aircraft_from_adsbdb(
             registration
@@ -407,7 +449,7 @@ def get_aircraft(
             detail=get_message(lang, "not_found")
         )
 
-    # Save to database.
+    # 3. Save to database.
     try:
         saved = (
             db.table("aircraft_cache")
