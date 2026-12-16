@@ -4,7 +4,6 @@ import csv
 import io
 import json
 
-from functools import lru_cache
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -13,10 +12,14 @@ from fastapi import FastAPI, HTTPException, Query
 from supabase import create_client, Client
 
 
+# ==========================================
+# APP CONFIGURATION
+# ==========================================
+
 app = FastAPI(
     title="AeroData API",
     description="Aviation information API",
-    version="1.2.0"
+    version="1.3.0"
 )
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
@@ -34,6 +37,10 @@ OURAIRPORTS_BASE = (
     "https://davidmegginson.github.io/ourairports-data/"
 )
 
+
+# ==========================================
+# TRANSLATIONS
+# ==========================================
 
 MESSAGES = {
     "en": {
@@ -57,7 +64,7 @@ MESSAGES = {
     "id": {
         "not_found": "Informasi tidak ditemukan.",
         "database_error": "Kesalahan koneksi database.",
-        "not_configured": "Database belum dikonfigurasi.",
+        "not_configured": "Database belum dikonfigurasi。",
         "provider_error": "Penyedia data sementara tidak tersedia."
     },
     "de": {
@@ -80,25 +87,29 @@ def get_database() -> Client:
             status_code=503,
             detail="Database is not configured."
         )
+
     return supabase
 
 
-def download_csv(filename: str):
+# ==========================================
+# CSV HELPERS
+# ==========================================
+
+def open_csv(filename: str):
     url = OURAIRPORTS_BASE + filename
 
     request = Request(
         url,
-        headers={"User-Agent": "AeroData-API/1.2"}
+        headers={
+            "User-Agent": "AeroData-API/1.3"
+        }
     )
 
-    with urlopen(request, timeout=120) as response:
-        content = response.read().decode("utf-8-sig")
-
-    return csv.DictReader(io.StringIO(content))
+    return urlopen(request, timeout=60)
 
 
-def number_or_none(value):
-    if not value:
+def parse_number(value):
+    if value is None or value == "":
         return None
 
     try:
@@ -107,124 +118,149 @@ def number_or_none(value):
         return None
 
 
-@lru_cache(maxsize=1)
-def load_airport_catalog():
-    # Load country names.
-    countries = {}
-
-    for row in download_csv("countries.csv"):
-        code = row.get("code")
-        name = row.get("name")
-
-        if code and name:
-            countries[code] = name
-
-    # Load airports and create code indexes.
-    by_icao = {}
-    by_iata = {}
-    by_ident = {}
-
-    for row in download_csv("airports.csv"):
-        ident = (row.get("ident") or "").upper()
-        icao = (row.get("icao_code") or "").upper()
-        iata = (row.get("iata_code") or "").upper()
-
-        if not ident:
-            continue
-
-        airport = {
-            "ident": ident,
-            "icao": icao or ident,
-            "iata": iata or None,
-            "name": row.get("name"),
-            "city": row.get("municipality"),
-            "country": countries.get(
-                row.get("iso_country"),
-                row.get("iso_country")
-            ),
-            "latitude": number_or_none(
-                row.get("latitude_deg")
-            ),
-            "longitude": number_or_none(
-                row.get("longitude_deg")
-            ),
-            "elevation": number_or_none(
-                row.get("elevation_ft")
-            )
-        }
-
-        by_ident[ident] = airport
-
-        if icao:
-            by_icao[icao] = airport
-
-        if iata:
-            by_iata[iata] = airport
-
-    # Load runway information.
-    runways_by_airport = {}
-
-    for row in download_csv("runways.csv"):
-        airport_ident = (
-            row.get("airport_ident") or ""
-        ).upper()
-
-        if not airport_ident:
-            continue
-
-        runway = {
-            "low_end": row.get("le_ident"),
-            "high_end": row.get("he_ident"),
-            "length_ft": number_or_none(
-                row.get("length_ft")
-            ),
-            "width_ft": number_or_none(
-                row.get("width_ft")
-            ),
-            "surface": row.get("surface"),
-            "lighted": row.get("lighted"),
-            "closed": row.get("closed")
-        }
-
-        runways_by_airport.setdefault(
-            airport_ident, []
-        ).append(runway)
-
-    return by_icao, by_iata, by_ident, runways_by_airport
-
-
-def find_airport(code: str):
-    by_icao, by_iata, by_ident, runways = (
-        load_airport_catalog()
+def parse_bool(value):
+    return str(value).strip().lower() in (
+        "1", "true", "yes"
     )
 
-    airport = (
-        by_icao.get(code)
-        or by_iata.get(code)
-        or by_ident.get(code)
-    )
 
-    if not airport:
+def get_country_name(country_code: str):
+    if not country_code:
         return None
 
-    result = {
-        "icao": airport["icao"],
-        "iata": airport["iata"],
-        "name": airport["name"],
-        "city": airport["city"],
-        "country": airport["country"],
-        "latitude": airport["latitude"],
-        "longitude": airport["longitude"],
-        "elevation": airport["elevation"],
+    with open_csv("countries.csv") as response:
+        stream = io.TextIOWrapper(
+            response,
+            encoding="utf-8-sig",
+            newline=""
+        )
+
+        reader = csv.DictReader(stream)
+
+        for row in reader:
+            if row.get("code") == country_code:
+                return row.get("name")
+
+    return country_code
+
+
+# ==========================================
+# AIRPORT DATA PROVIDER
+# ==========================================
+
+def find_airport_row(code: str):
+    with open_csv("airports.csv") as response:
+        stream = io.TextIOWrapper(
+            response,
+            encoding="utf-8-sig",
+            newline=""
+        )
+
+        reader = csv.DictReader(stream)
+
+        for row in reader:
+            iata = (
+                row.get("iata_code") or ""
+            ).upper()
+
+            icao = (
+                row.get("icao_code") or ""
+            ).upper()
+
+            ident = (
+                row.get("ident") or ""
+            ).upper()
+
+            if code in (iata, icao, ident):
+                return row
+
+    return None
+
+
+def find_runways(airport_ident: str):
+    results = []
+
+    with open_csv("runways.csv") as response:
+        stream = io.TextIOWrapper(
+            response,
+            encoding="utf-8-sig",
+            newline=""
+        )
+
+        reader = csv.DictReader(stream)
+
+        for row in reader:
+            if (
+                (row.get("airport_ident") or "").upper()
+                != airport_ident.upper()
+            ):
+                continue
+
+            results.append({
+                "low_end": row.get("le_ident"),
+                "high_end": row.get("he_ident"),
+                "length_ft": parse_number(
+                    row.get("length_ft")
+                ),
+                "width_ft": parse_number(
+                    row.get("width_ft")
+                ),
+                "surface": row.get("surface"),
+                "lighted": parse_bool(
+                    row.get("lighted")
+                ),
+                "closed": parse_bool(
+                    row.get("closed")
+                )
+            })
+
+    return results
+
+
+def fetch_airport_from_provider(code: str):
+    row = find_airport_row(code)
+
+    if not row:
+        return None
+
+    ident = row.get("ident")
+
+    country = get_country_name(
+        row.get("iso_country")
+    )
+
+    runways = find_runways(ident)
+
+    return {
+        "icao": (
+            row.get("icao_code")
+            or ident
+        ),
+        "iata": (
+            row.get("iata_code")
+            or None
+        ),
+        "name": row.get("name"),
+        "city": row.get("municipality"),
+        "country": country,
+        "latitude": parse_number(
+            row.get("latitude_deg")
+        ),
+        "longitude": parse_number(
+            row.get("longitude_deg")
+        ),
+        "elevation": parse_number(
+            row.get("elevation_ft")
+        ),
         "photo_url": None,
         "source": "OurAirports",
-        "runways": runways.get(
-            airport["ident"], []
-        )
+        "runways": runways
     }
 
-    return result
 
+# ==========================================
+# AIRCRAFT DATA PROVIDER
+# ==========================================
 
 def fetch_aircraft_from_adsbdb(registration: str):
     url = (
@@ -234,11 +270,13 @@ def fetch_aircraft_from_adsbdb(registration: str):
 
     request = Request(
         url,
-        headers={"User-Agent": "AeroData-API/1.2"}
+        headers={
+            "User-Agent": "AeroData-API/1.3"
+        }
     )
 
     try:
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=20) as response:
             result = json.loads(
                 response.read().decode("utf-8")
             )
@@ -252,11 +290,8 @@ def fetch_aircraft_from_adsbdb(registration: str):
             return None
         raise
 
-    except (URLError, TimeoutError, json.JSONDecodeError):
-        raise
 
-
-def convert_aircraft_data(aircraft: dict) -> dict:
+def convert_aircraft_data(aircraft: dict):
     return {
         "registration": aircraft.get("registration"),
         "manufacturer": aircraft.get("manufacturer"),
@@ -277,12 +312,16 @@ def convert_aircraft_data(aircraft: dict) -> dict:
     }
 
 
+# ==========================================
+# HOME AND HEALTH
+# ==========================================
+
 @app.get("/")
 def home():
     return {
         "name": "AeroData API",
         "status": "online",
-        "version": "1.2.0"
+        "version": "1.3.0"
     }
 
 
@@ -294,6 +333,10 @@ def health():
     }
 
 
+# ==========================================
+# AIRCRAFT ENDPOINT
+# ==========================================
+
 @app.get("/aircraft/{registration}")
 def get_aircraft(
     registration: str,
@@ -302,6 +345,7 @@ def get_aircraft(
     db = get_database()
     registration = registration.strip().upper()
 
+    # Check database cache.
     try:
         result = (
             db.table("aircraft_cache")
@@ -311,38 +355,60 @@ def get_aircraft(
             .execute()
         )
 
-        if result.data:
-            return {
-                "success": True,
-                "type": "aircraft",
-                "cached": True,
-                "data": result.data[0]
-            }
+    except Exception as error:
+        print(
+            "AIRCRAFT CACHE ERROR:",
+            repr(error),
+            flush=True
+        )
 
-        try:
-            aircraft = fetch_aircraft_from_adsbdb(
-                registration
-            )
-        except Exception:
-            raise HTTPException(
-                status_code=503,
-                detail=get_message(lang, "provider_error")
-            )
+        raise HTTPException(
+            status_code=500,
+            detail=get_message(lang, "database_error")
+        )
 
-        if not aircraft:
-            raise HTTPException(
-                status_code=404,
-                detail=get_message(lang, "not_found")
-            )
+    if result.data:
+        return {
+            "success": True,
+            "type": "aircraft",
+            "cached": True,
+            "data": result.data[0]
+        }
 
-        aircraft_data = convert_aircraft_data(aircraft)
+    # Fetch from ADSBdb.
+    try:
+        aircraft = fetch_aircraft_from_adsbdb(
+            registration
+        )
 
-        if not aircraft_data.get("registration"):
-            raise HTTPException(
-                status_code=404,
-                detail=get_message(lang, "not_found")
-            )
+    except Exception as error:
+        print(
+            "AIRCRAFT PROVIDER ERROR:",
+            repr(error),
+            flush=True
+        )
 
+        raise HTTPException(
+            status_code=503,
+            detail=get_message(lang, "provider_error")
+        )
+
+    if not aircraft:
+        raise HTTPException(
+            status_code=404,
+            detail=get_message(lang, "not_found")
+        )
+
+    aircraft_data = convert_aircraft_data(aircraft)
+
+    if not aircraft_data.get("registration"):
+        raise HTTPException(
+            status_code=404,
+            detail=get_message(lang, "not_found")
+        )
+
+    # Save to database.
+    try:
         saved = (
             db.table("aircraft_cache")
             .upsert(aircraft_data)
@@ -355,21 +421,29 @@ def get_aircraft(
             else aircraft_data
         )
 
-        return {
-            "success": True,
-            "type": "aircraft",
-            "cached": False,
-            "data": data
-        }
-
-    except HTTPException:
-    raise
-except Exception as error:
-    print("AIRPORT DATABASE ERROR:", repr(error), flush=True)
-    raise HTTPException(
-        status_code=500,
-        detail=get_message(lang, "database_error")
+    except Exception as error:
+        print(
+            "AIRCRAFT SAVE ERROR:",
+            repr(error),
+            flush=True
         )
+
+        raise HTTPException(
+            status_code=500,
+            detail=get_message(lang, "database_error")
+        )
+
+    return {
+        "success": True,
+        "type": "aircraft",
+        "cached": False,
+        "data": data
+    }
+
+
+# ==========================================
+# AIRPORT ENDPOINT
+# ==========================================
 
 @app.get("/airport/{code}")
 def get_airport(
@@ -379,8 +453,8 @@ def get_airport(
     db = get_database()
     code = code.strip().upper()
 
+    # 1. Check ICAO cache.
     try:
-        # Check ICAO cache first.
         result = (
             db.table("airports_cache")
             .select("*")
@@ -389,7 +463,7 @@ def get_airport(
             .execute()
         )
 
-        # Then check IATA cache.
+        # 2. Check IATA cache.
         if not result.data:
             result = (
                 db.table("airports_cache")
@@ -399,30 +473,50 @@ def get_airport(
                 .execute()
             )
 
-        if result.data:
-            return {
-                "success": True,
-                "type": "airport",
-                "cached": True,
-                "data": result.data[0]
-            }
+    except Exception as error:
+        print(
+            "AIRPORT CACHE ERROR:",
+            repr(error),
+            flush=True
+        )
 
-        # Search OurAirports dataset.
-        try:
-            airport = find_airport(code)
-        except Exception:
-            raise HTTPException(
-                status_code=503,
-                detail=get_message(lang, "provider_error")
-            )
+        raise HTTPException(
+            status_code=500,
+            detail=get_message(lang, "database_error")
+        )
 
-        if not airport:
-            raise HTTPException(
-                status_code=404,
-                detail=get_message(lang, "not_found")
-            )
+    if result.data:
+        return {
+            "success": True,
+            "type": "airport",
+            "cached": True,
+            "data": result.data[0]
+        }
 
-        # Save airport and runway data.
+    # 3. Fetch from OurAirports.
+    try:
+        airport = fetch_airport_from_provider(code)
+
+    except Exception as error:
+        print(
+            "AIRPORT PROVIDER ERROR:",
+            repr(error),
+            flush=True
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail=get_message(lang, "provider_error")
+        )
+
+    if not airport:
+        raise HTTPException(
+            status_code=404,
+            detail=get_message(lang, "not_found")
+        )
+
+    # 4. Save to Supabase.
+    try:
         saved = (
             db.table("airports_cache")
             .upsert(airport)
@@ -435,21 +529,29 @@ def get_airport(
             else airport
         )
 
-        return {
-            "success": True,
-            "type": "airport",
-            "cached": False,
-            "data": data
-        }
+    except Exception as error:
+        print(
+            "AIRPORT SAVE ERROR:",
+            repr(error),
+            flush=True
+        )
 
-    except HTTPException:
-        raise
-    except Exception:
         raise HTTPException(
             status_code=500,
             detail=get_message(lang, "database_error")
         )
 
+    return {
+        "success": True,
+        "type": "airport",
+        "cached": False,
+        "data": data
+    }
+
+
+# ==========================================
+# AIRLINE ENDPOINT
+# ==========================================
 
 @app.get("/airline/{code}")
 def get_airline(
@@ -477,22 +579,26 @@ def get_airline(
                 .execute()
             )
 
-        if not result.data:
-            raise HTTPException(
-                status_code=404,
-                detail=get_message(lang, "not_found")
-            )
+    except Exception as error:
+        print(
+            "AIRLINE DATABASE ERROR:",
+            repr(error),
+            flush=True
+        )
 
-        return {
-            "success": True,
-            "type": "airline",
-            "data": result.data[0]
-        }
-
-    except HTTPException:
-        raise
-    except Exception:
         raise HTTPException(
             status_code=500,
             detail=get_message(lang, "database_error")
         )
+
+    if not result.data:
+        raise HTTPException(
+            status_code=404,
+            detail=get_message(lang, "not_found")
+        )
+
+    return {
+        "success": True,
+        "type": "airline",
+        "data": result.data[0]
+    }
